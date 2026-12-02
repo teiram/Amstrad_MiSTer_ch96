@@ -19,6 +19,8 @@ set_clock_groups -exclusive \
     -group [get_clocks { *|u_sdram_pll|*|divclk}]
 
 set_false_path -from [get_clocks {sys_top|emu|pll|pll_inst|altera_pll_i|cyclonev_pll|counter[2].output_counter|divclk}]
+# calibration clock-presence detector: samples clk itself as data (asynchronous by design)
+set_false_path -to [get_registers {*ram_bridge|clk_det}]
 
 # The cpuside memory strobes are level-held C0 (64 MHz) signals sampled at
 # 128 MHz: the transfer budget is one full T80 memory window, not the

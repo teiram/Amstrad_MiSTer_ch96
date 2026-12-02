@@ -51,8 +51,6 @@ assign DDRAM_BE   = 0;
 assign DDRAM_WE   = 0;
 
 assign LED_USER  = mf2_en | ioctl_download | tape_led | tape_adc_act;
-assign LED_DISK  = 0;
-assign LED_POWER = 0;
 assign BUTTONS   = 0;
 assign VGA_SCALER= 0;
 assign VGA_DISABLE = 0;
@@ -143,14 +141,23 @@ wire [63:0] cal_status;
 
 // cal_done lives in the clk_ram domain; synchronise it into clk_sys (2FF) so
 // the core reset and the loader wait can be held until both PSRAM chips are
-// calibrated. On a calibration failure cal_done still rises (cal3 falls back
-// to DEF_C), so the core always boots.
+// calibrated (and, in a PSRAM_CLEAR build, the RAM pages zeroed). After
+// CAL_RETRIES failed sweeps cal_done still rises on the fallback phase, so
+// the core always boots.
 reg cal_done_s0, cal_done_s1;
 always @(posedge clk_sys) begin
 	cal_done_s0 <= cal_done;
 	cal_done_s1 <= cal_done_s0;
 end
 wire cal_ready = cal_done_s1;
+
+// ram_bridge self-check busy: hold the CPU in reset until it ends (see reset)
+wire       chk_busy;
+reg  [1:0] chk_busy_sy;
+always @(posedge clk_sys) chk_busy_sy <= {chk_busy_sy[0], chk_busy};
+
+assign LED_DISK  = 0;
+assign LED_POWER = 0;
 
 pll pll
 (
@@ -320,7 +327,10 @@ reg   [1:0] sna_rle_state = 2'd0;
 reg   [7:0] sna_rle_count = 8'd0;
 reg   [7:0] sna_rle_value = 8'd0;
 
-assign ioctl_wait = ~cal_ready | romdl_wait | (sna_download && |sna_rle_count && (sna_rle_state == 2'd0));
+// tape_wr: a CDT byte is still waiting for its PSRAM write (ram_bridge only starts
+// tape ops in CPU-safe slots, and the CPU keeps running during a tape download)
+assign ioctl_wait = ~cal_ready | romdl_wait | (sna_download && |sna_rle_count && (sna_rle_state == 2'd0)) |
+                    (tape_download & tape_wr);
 
 function automatic [1:0] valid_model(input [1:0] requested);
 	begin
@@ -339,7 +349,12 @@ reg  [22:0] boot_a;
 reg   [1:0] boot_bank;
 reg   [7:0] boot_dout;
 
-reg [255:0] rom_map = '0;
+// Upper-ROM slots present, per model region (0 = 6128, 1 = 664, 2 = 464). A single
+// shared map marked e.g. AMSDOS (slot 7, loaded only into the 6128/664 regions) as
+// present for the 464 too, whose slot 7 then read never-written PSRAM (random after
+// power-on) and the 464 firmware's ROM scan could crash on it.
+reg [255:0] rom_map0 = '0, rom_map1 = '0, rom_map2 = '0;
+wire [255:0] rom_map = (model == 2'd0) ? rom_map0 : (model == 2'd1) ? rom_map1 : rom_map2;
 
 reg         romdl_wait = 0;
 always @(posedge clk_sys) begin
@@ -419,10 +434,15 @@ end
 		if(boot_wr & romdl_wait) begin
 			boot_wr <= 0;
 			// load expansion ROM into both banks if manually loaded or boot name is boot.eXX
+			if(boot_a[20]) case(boot_bank)
+				2'd0: rom_map0[boot_a[19:14]] <= 1;
+				2'd1: rom_map1[boot_a[19:14]] <= 1;
+				2'd2: rom_map2[boot_a[19:14]] <= 1;
+				default: ;
+			endcase
 			if(rom_download && (ioctl_index[7:6]==1 || ioctl_index[5:0]) && !boot_bank) boot_bank <= 1;
 			else begin
 				{boot_wr, romdl_wait} <= 0;
-				if(boot_a[20]) rom_map[boot_a[19:14]] <= 1;
 				if(combo && &boot_a[13:0]) begin
 					combo <= 0;
 					page  <= 9'h1FF;
@@ -673,7 +693,16 @@ wire use_boot = reset | boot_load;
 wire [15:0] vram_dout;
 wire [14:0] vram_addr;
 
-ram_bridge ram_bridge(
+ram_bridge #(
+`ifdef PSRAM_CLEAR
+	.CLR_EN(1'b1)        // debug build: zero the RAM pages before boot
+`else
+	.CLR_EN(1'b0)
+`endif
+`ifdef PSRAM_BASELINE
+	, .FAST_PATH(0), .LEAN(1)  // A/B build: old read path
+`endif
+) ram_bridge(
 	.init(~locked),
 	.clk(clk_ram),
 	.clk_cap(clk_cap),
@@ -686,6 +715,10 @@ ram_bridge ram_bridge(
 	.cal_fail(cal_fail),
 	.cal_busy(cal_busy),
 	.cal_status(cal_status),
+	.chk_req(1'b0),                     // self-check at boot only (a soft-reset re-check raced the short OSD reset pulse)
+	.chk_busy(chk_busy),
+	.wverify(1'b0),                     // diagnostics (write read-back) off
+	.m1(m1),
 
 	// chip 1 (U1): CPU / loader / tape RAM
 	.PSRAM_SCLK(PSRAM_SCLK),
@@ -712,11 +745,11 @@ ram_bridge ram_bridge(
 
 	.tape_addr(tape_download ? tape_last_addr : tape_play_addr),
 	.tape_din(tape_din),
-	.tape_dout(tape_dout),
+	.tape_dout(tape_pf_dout),
 	.tape_wr(tape_wr),
 	.tape_wr_ack(tape_wr_ack),
-	.tape_rd((tape_data_req ^ tape_data_ack) & ~ioctl_download),
-	.tape_rd_ack(tape_data_ack)
+	.tape_rd(tape_pf_req ^ tape_pf_ack),   // prefetch reads, see CDT playback
+	.tape_rd_ack(tape_pf_ack)
 );
 
 reg [1:0] model = 2'd0;
@@ -726,7 +759,9 @@ always @(posedge clk_sys) begin
 	if(sna_load) model <= sna_model;
 	else if(reset) model <= menu_model;
 	old_sna_download_reset <= sna_download;
-	reset <= RESET | ~cal_ready | status[0] | status[32] | buttons[1] | rom_download | key_reset | dan_download |
+	// chk_busy: the OSD/button reset also re-runs the PSRAM self-check, which takes
+	// both chips for longer than the reset pulse; keep the CPU in reset until it ends
+	reset <= RESET | ~cal_ready | status[0] | status[32] | buttons[1] | rom_download | key_reset | dan_download | chk_busy_sy[1] |
 	         sna_download | sna_finish_pending | (old_sna_download_reset & ~sna_download) | (sna_apply_cnt > 3'd2);
 end
 
@@ -739,14 +774,31 @@ wire        tape_wr_ack;
 wire        tape_read;
 wire        tape_running;
 wire        tape_data_req;
-wire        tape_data_ack;
+reg         tape_data_ack = 0;
 reg         tape_reset;
-wire  [7:0] tape_dout;
+reg   [7:0] tape_dout;
 reg  [22:0] tape_play_addr;
 wire        tape_motor;
 
+// Tape byte prefetch. ram_bridge serves tape ops only in CPU-safe slots, which can
+// be µs away; the player stops its pulse output while it waits for a byte, so the
+// slot wait turned into pulse jitter and broke turbo loaders. The byte at
+// tape_play_addr is fetched ahead into tape_pf_data and handed to the player at
+// once (same order and end-of-tape clamp as before); the next fetch then has a
+// whole byte time (~ms) to get through. Nothing is fetched with no tape loaded:
+// the 8255 resets to input mode (port C = FF = motor on), so the player runs at
+// every boot and would otherwise read the tape area continuously.
+wire  [7:0] tape_pf_dout;
+wire        tape_pf_ack;
+reg         tape_pf_req = 0;
+reg         tape_pf_busy = 0, tape_pf_valid = 0, tape_pf_stale = 0;
+reg   [7:0] tape_pf_data;
+
+// player takes the buffered byte this cycle (same condition as the branch below)
+wire tape_hand = ~(reset | Fn[2]) & ~tape_download & (tape_data_req ^ tape_data_ack) & tape_pf_valid;
+
 always @(posedge clk_sys) begin
-	reg old_tape_ack;
+	reg old_pf_ack;
 	reg old_dan_download;
 
 	if(tape_wr_ack | reset) tape_wr <= 0;
@@ -756,21 +808,43 @@ always @(posedge clk_sys) begin
 		tape_last_addr <= ioctl_addr[22:0];
 	end
 
-	old_tape_ack <= tape_data_ack;
+	// prefetch: fetch result
+	old_pf_ack <= tape_pf_ack;
+	if (old_pf_ack ^ tape_pf_ack) begin
+		tape_pf_busy  <= 0;
+		tape_pf_stale <= 0;
+		if (~tape_pf_stale) begin
+			tape_pf_data  <= tape_pf_dout;
+			tape_pf_valid <= 1;
+		end
+	end
+	// prefetch: start a fetch of the byte at tape_play_addr
+	else if (~tape_pf_valid & ~tape_pf_busy & |tape_last_addr & ~ioctl_download & ~reset & ~Fn[2]) begin
+		tape_pf_req  <= ~tape_pf_req;
+		tape_pf_busy <= 1;
+	end
 
 	if (reset | Fn[2]) begin
 		tape_play_addr <= 0;
 		tape_last_addr <= 0;
 		tape_reset <= 1;
+		tape_pf_valid <= 0;
+		if (tape_pf_busy) tape_pf_stale <= 1;
 	end
 	else begin
 		tape_reset <= 0;
 		if (tape_download) begin
 			tape_play_addr <= 0;
 			tape_reset <= 1;
+			tape_pf_valid <= 0;
+			if (tape_pf_busy) tape_pf_stale <= 1;
 		end
-		else if ((old_tape_ack ^ tape_data_ack) && (tape_play_addr < tape_last_addr)) begin
-			tape_play_addr <= tape_play_addr + 1'd1;
+		else if (tape_hand) begin
+			// player request: hand over the buffered byte at once
+			tape_dout     <= tape_pf_data;
+			tape_data_ack <= ~tape_data_ack;
+			tape_pf_valid <= 0;
+			if (tape_play_addr < tape_last_addr) tape_play_addr <= tape_play_addr + 1'd1;
 		end
 	end
 end

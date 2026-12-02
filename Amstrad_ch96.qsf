@@ -60,6 +60,7 @@ set_global_assignment -name SDC_FILE Amstrad_ch96.sdc
 
 source template/sys/pins_ch96.tcl
 source template/sys/hps_ch96.tcl
+set_global_assignment -name QIP_FILE template/sys/psram/psram.qip
 source files.qip
 
 
